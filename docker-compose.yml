@@ -29,7 +29,10 @@ services:
     environment:
       ENDPOINTS: receiver-old@receiver-old:9001,receiver-new@receiver-new:9002
       CONTROL_URLS: receiver-old=http://receiver-old:19001,receiver-new=http://receiver-new:19002
-      STAGING_CAP_BYTES: "65536"
+      # Small enough that a few concurrent 4-8 KiB packages saturate it, so
+      # the admission policy (head overtaking / wait_ms 429) is easy to
+      # observe via scripts/demo_admission.py and GET /gateway/stats.
+      STAGING_CAP_BYTES: "16384"
       MAX_DOC_BYTES: "8192"
       PORT: "8000"
     ports:

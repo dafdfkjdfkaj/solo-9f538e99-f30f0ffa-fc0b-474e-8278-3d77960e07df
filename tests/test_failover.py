@@ -69,6 +69,10 @@ class Fixture:
         return {doc_id: asyncio.create_task(self.core.submit(doc_id, body))
                 for doc_id, body in specs}
 
+    def submit(self, doc_id, body, wait_ms=None):
+        return asyncio.create_task(
+            self.core.submit(doc_id, body, wait_ms=wait_ms))
+
     def rec_by_id(self, doc_id):
         for rec in self.core.records.values():
             if rec.doc_id == doc_id:
@@ -208,6 +212,180 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(res["endpoint"], "receiver-new")
             self.assertEqual(fx.core.active.endpoint_name, "receiver-new")
 
+    # ------------------------------ admission scheduling (new policy)
+    async def test_admission_small_packets_use_spare_bytes_then_reserve(self):
+        # Cap 10 KiB. An 8 KiB withheld fill holds most of the budget. A
+        # 7 KiB head cannot fit; a small follower overtakes it once. After
+        # the connection drops (freeing all quota) and a new 6 KiB fill is
+        # staged on the new endpoint, a second follower overtakes the head
+        # again; the third small follower must then wait because after two
+        # overtakes the spare bytes are reserved for the head.
+        async with Fixture(cap=10 * KiB) as fx:
+            await fx.old.set_withhold(True)
+            t_fill = fx.submit("fill", b"f" * (8 * KiB))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 8 * KiB))
+
+            head = fx.submit("head", b"H" * (7 * KiB))
+            small1 = fx.submit("small1", b"1" * (2 * KiB))  # overtake 1
+            await asyncio.sleep(0.1)
+            self.assertFalse(head.done())
+            self.assertTrue(small1.done())
+            self.assertEqual(fx.rec_by_id("head").overtaken, 1)
+            self.assertEqual(fx.core.staged_bytes, 10 * KiB)
+
+            # Drop the connection: every in-flight package resolves unknown
+            # and its staging is released; failover reaches the new endpoint.
+            await fx.old.disconnect_all()
+            fill_res = await asyncio.wait_for(t_fill, 5)
+            small1_res = await asyncio.wait_for(small1, 5)
+            self.assertEqual(fill_res["status"], "unknown")
+            self.assertEqual(small1_res["status"], "unknown")
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 0))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.active is not None
+                and fx.core.active.endpoint_name == "receiver-new"))
+
+            # Stage 6 KiB on the new endpoint: the 7 KiB head still cannot
+            # fit (4 KiB free). A 3 KiB follower overtakes it the 2nd time.
+            t_hold = fx.submit("hold", b"k" * (6 * KiB))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 6 * KiB))
+            small2 = fx.submit("small2", b"2" * (3 * KiB))
+            self.assertTrue(await wait_for(lambda: small2.done()))
+            self.assertEqual(fx.rec_by_id("head").overtaken, 2)
+            self.assertEqual(fx.core.staged_bytes, 9 * KiB)
+
+            # A further 1 KiB follower fits mathematically (1 KiB free) but
+            # must NOT jump: bytes are reserved for the head now.
+            small3 = fx.submit("small3", b"3" * KiB)
+            await asyncio.sleep(0.1)
+            self.assertFalse(small3.done())
+            self.assertEqual(
+                [p["id"] for p in
+                 fx.core.stats()["staging"]["waiting_packages"]],
+                ["head", "small3"])
+
+            # Once the hold completes (6 KiB released), 7 KiB are free:
+            # the head is admitted first, then small3.
+            hold_res = await asyncio.wait_for(t_hold, 5)
+            self.assertEqual(hold_res["status"], "archived")
+            head_res = await asyncio.wait_for(head, 5)
+            small3_res = await asyncio.wait_for(small3, 5)
+            self.assertEqual(head_res["status"], "archived")
+            self.assertEqual(small3_res["status"], "archived")
+            self.assertEqual(
+                (await asyncio.wait_for(small2, 5))["status"], "archived")
+            self.assertTrue(
+                await wait_for(lambda: fx.core.staged_bytes == 0))
+
+    async def test_admission_wait_ms_returns_429_and_never_opens_stream(self):
+        from gateway.admission import AdmissionTimeout
+
+        async with Fixture(cap=10 * KiB) as fx:
+            await fx.old.set_withhold(True)
+            t_fill = fx.submit("fill", b"f" * (10 * KiB))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 10 * KiB))
+            # Nothing fits; a 1 KiB package with a short deadline must time
+            # out of the admission queue without consuming any quota.
+            t_late = fx.submit("late", b"L" * KiB, wait_ms=150)
+            with self.assertRaises(AdmissionTimeout):
+                await asyncio.wait_for(t_late, 5)
+            self.assertEqual(fx.core.staged_bytes, 10 * KiB)
+            self.assertEqual(fx.core.admission.timeouts, 1)
+            self.assertNotIn("late", fx.old.archives,
+                             "a rejected package must never open a stream")
+            # Releasing quota lets an unbounded package through afterwards.
+            await fx.old.set_withhold(False)
+            await fx.old.release_receipts()
+            await asyncio.wait_for(t_fill, 5)
+            t_after = fx.submit("after", b"a" * KiB)
+            self.assertEqual(
+                (await asyncio.wait_for(t_after, 5))["status"], "archived")
+
+    async def test_head_expiry_promotes_new_head_without_quota_release(self):
+        from gateway.admission import AdmissionTimeout
+
+        async with Fixture(cap=10 * KiB) as fx:
+            await fx.old.set_withhold(True)
+            t_fill = fx.submit("fill", b"f" * (10 * KiB))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 10 * KiB))
+            t_doomed = fx.submit("doomed", b"D" * (4 * KiB), wait_ms=250)
+            # A zero-byte package behind it fits the moment the head expires.
+            t_zero = fx.submit("zero", b"")
+            # Make sure both are queued before the deadline runs.
+            self.assertTrue(await wait_for(
+                lambda: [p["id"] for p in fx.core.admission.queue]
+                == ["doomed", "zero"]))
+            with self.assertRaises(AdmissionTimeout):
+                await asyncio.wait_for(t_doomed, 5)
+            self.assertTrue(await wait_for(lambda: t_zero.done()))
+            self.assertEqual(t_zero.result()["status"], "archived")
+            self.assertEqual(fx.core.staged_bytes, 10 * KiB,
+                             "zero-byte admission adds no staging bytes")
+            await fx.old.set_withhold(False)
+            await fx.old.release_receipts()
+            await asyncio.wait_for(t_fill, 5)
+
+    async def test_stats_reports_waiting_packages_and_staging_peak(self):
+        async with Fixture(cap=10 * KiB) as fx:
+            await fx.old.set_withhold(True)
+            t_fill = fx.submit("fill", b"f" * (8 * KiB))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 8 * KiB))
+            t_head = fx.submit("head", b"H" * (6 * KiB))
+            t_small = fx.submit("small", b"s" * (2 * KiB))
+            await asyncio.sleep(0.1)
+            stats = fx.core.stats()
+            self.assertEqual(stats["staging"]["cap_bytes"], 10 * KiB)
+            self.assertEqual(stats["staging"]["current_bytes"], 10 * KiB)
+            self.assertGreaterEqual(stats["staging"]["peak_bytes"], 10 * KiB)
+            self.assertEqual(stats["staging"]["waiting"], 1)
+            self.assertEqual(
+                stats["staging"]["waiting_packages"][0]["id"], "head")
+            self.assertEqual(
+                stats["staging"]["waiting_packages"][0]["overtaken"], 1)
+            await fx.old.set_withhold(False)
+            await fx.old.release_receipts()
+            await asyncio.gather(t_fill, t_head, t_small)
+
+    async def test_goaway_retransmit_keeps_original_staging_quota(self):
+        # The retransmitted body keeps its original staging reservation; no
+        # extra quota is charged and it is released only after the resend.
+        async with Fixture(cap=12 * KiB, old_delay_ms=250) as fx:
+            await fx.old.set_withhold(True)
+            specs = bodies("r", 4, 1 * KiB)
+            tasks = fx.submit_many(specs)
+            self.assertTrue(await wait_for(
+                lambda: len(fx.core.records) == 4 and all(
+                    r.state == "inflight"
+                    for r in fx.core.records.values())))
+            self.assertEqual(fx.core.staged_bytes, 4 * KiB)
+            by_stream = sorted(fx.core.records.values(),
+                               key=lambda r: r.stream_id)
+            cut = by_stream[0].stream_id
+            await fx.old.send_goaway(last_stream_id=cut)
+            self.assertTrue(await wait_for(
+                lambda: fx.core.active is not None
+                and fx.core.active.endpoint_name == "receiver-new"))
+            # Retransmissions never charged extra staging: still <= 4 KiB.
+            self.assertLessEqual(fx.core.staged_bytes, 4 * KiB)
+            moved = {r.doc_id for r in by_stream if r.stream_id > cut}
+            for doc_id in moved:
+                res = await asyncio.wait_for(tasks[doc_id], 5)
+                self.assertTrue(res["retransmitted"])
+                self.assertEqual(res["endpoint"], "receiver-new")
+            await fx.old.set_withhold(False)
+            await fx.old.release_receipts()
+            for doc_id, t in tasks.items():
+                self.assertEqual(
+                    (await asyncio.wait_for(t, 5))["status"], "archived")
+            self.assertTrue(
+                await wait_for(lambda: fx.core.staged_bytes == 0))
+
     async def test_app_endpoints(self):
         async with Fixture() as fx:
             app = create_app(fx.core)
@@ -240,6 +418,32 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stats["staging"]["cap_bytes"], 64 * KiB)
                 self.assertIn("peak_bytes", stats["staging"])
                 self.assertEqual(stats["active_endpoint"], "receiver-old")
+
+    async def test_app_returns_429_on_wait_ms_and_rejects_bad_wait_ms(self):
+        async with Fixture(cap=8 * KiB) as fx:
+            await fx.old.set_withhold(True)
+            t_fill = fx.submit("fill", b"f" * (8 * KiB))
+            self.assertTrue(await wait_for(
+                lambda: fx.core.staged_bytes == 8 * KiB))
+            app = create_app(fx.core)
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                    transport=transport, base_url="http://gw") as client:
+                # Full staging + short wait_ms -> 429, and no stream opened.
+                resp = await client.post("/docs", json={
+                    "id": "late", "body": "x" * KiB, "wait_ms": 120})
+                self.assertEqual(resp.status_code, 429)
+                self.assertNotIn("late", fx.old.archives)
+                # wait_ms must be a positive integer.
+                resp = await client.post("/docs", json={
+                    "id": "zero", "body": "y", "wait_ms": 0})
+                self.assertEqual(resp.status_code, 422)
+                resp = await client.post("/docs", json={
+                    "id": "neg", "body": "y", "wait_ms": -5})
+                self.assertEqual(resp.status_code, 422)
+            await fx.old.set_withhold(False)
+            await fx.old.release_receipts()
+            await asyncio.wait_for(t_fill, 5)
 
 
 if __name__ == "__main__":

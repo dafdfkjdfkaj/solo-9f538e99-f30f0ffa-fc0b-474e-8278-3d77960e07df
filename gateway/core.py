@@ -1,9 +1,13 @@
 """Gateway core: admission quota, single shared h2 connection, failover.
 
 Staging policy (bodies retained for possible retransmission):
-  * A body is staged at admission, bounded by `staging_cap_bytes`. If the cap
-    cannot fit it right now the *new* package waits; an oversized single
-    package is rejected before this (see app layer).
+  * A body is staged at admission, bounded by `staging_cap_bytes`. If the
+    cap cannot fit it right now the package waits in the admission queue
+    (AdmissionController); an oversized single package is rejected before
+    this (see app layer). Admission is head-first when the head fits, but a
+    blocked head may be overtaken at most twice by earlier-arriving fitting
+    packages behind it, after which spare bytes are reserved for the head;
+    wait_ms limits how long a package may remain unadmitted (429 otherwise).
   * While a package is in flight on a connection that could still fail over
     (i.e. not the final endpoint) its body stays staged.
   * The body is released as soon as retransmission is no longer needed:
@@ -13,6 +17,8 @@ Staging policy (bodies retained for possible retransmission):
       - the package's final allowed attempt has been sent (it was sent to
         the last endpoint, or its one retransmission is done), or
       - the package is resolved "unknown" (connection lost, no receipt).
+  * GOAWAY retransmissions keep the body's original staging reservation
+    until the retransmission is sent, so they consume no new quota.
   * `peak_bytes` is the high-water mark of staged bytes.
 """
 
@@ -24,6 +30,7 @@ import json
 import logging
 from dataclasses import dataclass, field
 
+from .admission import AdmissionController, AdmissionTimeout
 from .h2client import H2ClientConnection
 
 log = logging.getLogger("gateway.core")
@@ -37,7 +44,9 @@ class PackageRecord:
     future: asyncio.Future
     size: int = 0
     sha256: str = ""
-    state: str = "queued"          # queued|inflight|archived|unknown
+    # queued|inflight|archived|unknown|rejected (rejected = wait_ms expired
+    # before admission; no stream is ever opened for such a package)
+    state: str = "queued"
     staged: bool = False
     retransmitted: bool = False
     endpoint: str | None = None
@@ -46,6 +55,11 @@ class PackageRecord:
     receipt: dict | None = None
     receipt_buf: bytearray = field(default_factory=bytearray)
     note: str | None = None
+    # Admission scheduling fields (managed by AdmissionController).
+    wait_ms: int | None = None
+    enqueued_at: float = 0.0
+    overtaken: int = 0
+    _admit_future: object = None
 
     def describe(self) -> dict:
         return {
@@ -58,6 +72,8 @@ class PackageRecord:
             "retransmitted": self.retransmitted,
             "endpoint": self.endpoint,
             "stream_id": self.stream_id,
+            "wait_ms": self.wait_ms,
+            "overtaken": self.overtaken,
             "note": self.note,
         }
 
@@ -71,9 +87,7 @@ class GatewayCore:
         self.endpoint_index = 0
         self.cap = staging_cap_bytes
 
-        self.staged_bytes = 0
-        self.peak_bytes = 0
-        self._cond = asyncio.Condition()
+        self.admission = AdmissionController(staging_cap_bytes)
 
         self.active: H2ClientConnection | None = None
         self.conns: list[H2ClientConnection] = []
@@ -85,8 +99,17 @@ class GatewayCore:
         self._seq = 0
         self.exhausted = False
 
+    @property
+    def staged_bytes(self) -> int:
+        return self.admission.staged_bytes
+
+    @property
+    def peak_bytes(self) -> int:
+        return self.admission.peak_bytes
+
     # ------------------------------------------------------------ lifecycle
     async def start(self):
+        await self.admission.start()
         await self._connect_current()
 
     async def _connect_current(self):
@@ -102,13 +125,16 @@ class GatewayCore:
     async def close(self):
         for conn in self.conns:
             await conn.close()
+        await self.admission.close()
 
     async def reset(self):
         """Drill aid: drop all connections, resolve everything in flight as
         unknown, forget the ledger/peak, and reconnect to the first endpoint.
+        Packages still waiting for admission are rejected (429 at the API).
         """
         if self._failover_task is not None and not self._failover_task.done():
             self._failover_task.cancel()
+        await self.admission.abort_all("gateway reset")
         for rec in self._pending_retransmit:
             self._resolve_unknown(rec, "gateway reset")
         self._pending_retransmit.clear()
@@ -124,43 +150,50 @@ class GatewayCore:
         self.exhausted = False
         self.records.clear()
         self._seq = 0
-        self.staged_bytes = 0
-        self.peak_bytes = 0
-        async with self._cond:
-            self._cond.notify_all()
+        self.admission.reset_ledger(self.cap)
         await self._connect_current()
 
     # ------------------------------------------------------------- staging
     async def _stage(self, rec: PackageRecord):
-        async with self._cond:
-            while self.staged_bytes + rec.size > self.cap:
-                # Temporarily insufficient quota: new packages wait here.
-                await self._cond.wait()
-            self.staged_bytes += rec.size
-            rec.staged = True
-            if self.staged_bytes > self.peak_bytes:
-                self.peak_bytes = self.staged_bytes
+        """Block until the admission scheduler stages this package.
+
+        Raises AdmissionTimeout if its wait_ms deadline passes first; in
+        that case the package leaves the queue without consuming any quota
+        and must never open a stream.
+        """
+        await self.admission.acquire(rec)
+        rec.staged = True
 
     def _release(self, rec: PackageRecord):
         if rec.staged:
             rec.staged = False
-            self.staged_bytes -= rec.size
-            asyncio.create_task(self._notify())
-
-    async def _notify(self):
-        async with self._cond:
-            self._cond.notify_all()
+            self.admission.release(rec.size)
 
     # -------------------------------------------------------------- submit
-    async def submit(self, doc_id: str, body: bytes) -> dict:
+    async def submit(self, doc_id: str, body: bytes,
+                     wait_ms: int | None = None) -> dict:
         self._seq += 1
         rec = PackageRecord(
             seq=self._seq, doc_id=doc_id, body=body,
             future=asyncio.get_event_loop().create_future(),
-            size=len(body), sha256=hashlib.sha256(body).hexdigest())
+            size=len(body), sha256=hashlib.sha256(body).hexdigest(),
+            wait_ms=wait_ms)
         self.records[rec.seq] = rec
 
-        await self._stage(rec)
+        try:
+            await self._stage(rec)
+        except AdmissionTimeout:
+            # Deadline passed before admission: the record is already out
+            # of the scheduler queue and no quota/stream was consumed.
+            log.info("admission timeout seq=%d id=%s wait_ms=%s",
+                     rec.seq, rec.doc_id, wait_ms)
+            raise
+        except BaseException:
+            # Cancelled while still queued (or during admission): the
+            # scheduler already removed a still-queued record; make sure no
+            # staging quota leaks if admission had just completed.
+            self._release(rec)
+            raise
         try:
             while True:
                 conn = await self._wait_active()
@@ -177,6 +210,9 @@ class GatewayCore:
                 # Final attempt sent: no retransmission will ever happen,
                 # so the body no longer needs to be retained.
                 self._release(rec)
+        except asyncio.CancelledError:
+            self._release(rec)
+            raise
         except Exception as exc:
             self._release(rec)
             rec.state = "unknown"
@@ -315,11 +351,7 @@ class GatewayCore:
     # --------------------------------------------------------------- stats
     def stats(self) -> dict:
         return {
-            "staging": {
-                "current_bytes": self.staged_bytes,
-                "peak_bytes": self.peak_bytes,
-                "cap_bytes": self.cap,
-            },
+            "staging": self.admission.stats(),
             "active_endpoint": (self.active.endpoint_name
                                 if self.active else None),
             "endpoint_index": self.endpoint_index,

@@ -1,11 +1,17 @@
 """Gateway HTTP API.
 
-  POST /docs                upload one package: {"id": ..., "body": ...}
+  POST /docs                upload one package: {"id": ..., "body": ...,
+                            "wait_ms": optional positive int}
                             (body <= 8 KiB; set "body_base64": true for
                             binary). Responds when the archive result is
                             known: archived (with endpoint + receipt) or
-                            unknown. 413 if the single package is too big.
-  GET  /gateway/stats       staging current/peak/cap, connections, packages
+                            unknown. 413 if the single package is too big,
+                            422 if wait_ms is not a positive integer,
+                            429 if the wait_ms deadline passes before the
+                            admission scheduler can stage the package (in
+                            that case no stream is ever opened).
+  GET  /gateway/stats       staging current/peak/cap, waiting packages,
+                            admission timeouts, connections, packages
   GET  /gateway/overview    gateway stats + both receivers' archive stats
 
 Run:  python -m gateway.app
@@ -27,6 +33,7 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from .core import GatewayCore
+from .admission import AdmissionTimeout
 
 log = logging.getLogger("gateway.app")
 
@@ -37,6 +44,8 @@ class DocIn(BaseModel):
     id: str = Field(min_length=1, max_length=256)
     body: str = ""
     body_base64: bool = False
+    # Positive integer; omitted => wait indefinitely for staging quota.
+    wait_ms: int | None = Field(default=None, gt=0)
 
 
 def parse_endpoints() -> list[tuple[str, str, int]]:
@@ -96,7 +105,10 @@ def create_app(core: GatewayCore | None = None) -> FastAPI:
                 413, f"package body {len(body)} bytes can never fit the "
                      f"{core.cap} byte staging budget")
         try:
-            return await core.submit(doc.id, body)
+            return await core.submit(doc.id, body, wait_ms=doc.wait_ms)
+        except AdmissionTimeout as exc:
+            # Timed out waiting for staging quota: no stream was opened.
+            raise HTTPException(429, str(exc))
         except RuntimeError as exc:
             raise HTTPException(503, str(exc))
 

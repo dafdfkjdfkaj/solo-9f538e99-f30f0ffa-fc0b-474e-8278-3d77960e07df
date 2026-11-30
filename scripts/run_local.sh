@@ -11,7 +11,7 @@ RECEIVER_NAME=receiver-new DATA_PORT=9002 CONTROL_PORT=19002 \
   ARCHIVE_PROCESS_DELAY_MS=0 python3 -m receiver.server &
 ENDPOINTS=receiver-old@127.0.0.1:9001,receiver-new@127.0.0.1:9002 \
   CONTROL_URLS=receiver-old=http://127.0.0.1:19001,receiver-new=http://127.0.0.1:19002 \
-  STAGING_CAP_BYTES=65536 PORT=8000 python3 -m gateway.app &
+  STAGING_CAP_BYTES=16384 PORT=8000 python3 -m gateway.app &
 
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 echo "gateway:       http://127.0.0.1:8000  (POST /docs, GET /gateway/stats, /gateway/overview)"
